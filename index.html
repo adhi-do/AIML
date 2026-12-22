@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BootLens: Linux boot time and memory</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600&family=IBM+Plex+Sans+Condensed:wght@600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#f3f6f8;--ink:#152536;--mute:#566879;--line:#cbd5de;--mem:#087f8c;--bad:#c2361f;--slow:#b77900}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101c29;--ink:#e3ebf2;--mute:#9aadbf;--line:#2d4053;--mem:#4cc5cf;--bad:#ff735c;--slow:#f0b43c}}
+body{margin:0 auto;max-width:1000px;padding:24px 16px 60px;background:var(--bg);color:var(--ink);font:15px/1.5 'IBM Plex Sans',system-ui,sans-serif}
+h1,h2{font-family:'IBM Plex Sans Condensed',system-ui,sans-serif;line-height:1.15}
+h1{font-size:2.4rem;margin:0}h2{margin:40px 0 8px;border-bottom:2px solid var(--ink)}
+p{color:var(--mute);max-width:70ch}svg{width:100%;height:auto;display:block}
+text{fill:var(--ink);font-size:12px}.scroll{overflow:auto;max-height:440px}
+table{width:100%;border-collapse:collapse}th,td{padding:5px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child,td.l{text-align:left}td.l{white-space:normal}th{cursor:pointer;position:sticky;top:0;background:var(--bg)}
+tbody tr{cursor:pointer}input[type=range]{width:100%;accent-color:var(--mem)}
+.bad{color:var(--bad);font-weight:600}.slow{color:var(--slow);font-weight:600}
+</style></head><body>
+<h1>BootLens</h1>
+<p>See what slows your Linux boot and what holds your memory. Run <code>collect.sh</code>, then open the report here. The file is read in your browser and is not uploaded.</p>
+<label>Open bootlens.tsv <input type="file" id="file" accept=".tsv,.txt"></label>
+<p id="status"></p>
+
+<h2>Findings</h2><div id="find"></div>
+<h2>Startup timeline</h2>
+<p><span class="bad">Red</span> units are on systemd’s critical chain and take over 1 s. <span class="slow">Amber</span> units are slow but may be running in parallel. Times are seconds since the kernel started.</p>
+<div class="scroll" id="gantt"></div>
+<h2>Memory over time</h2>
+<p>Teal is the sum of process memory. Select a process in the table to overlay it in red.</p>
+<div id="area"></div>
+<label>Moment: <b id="tl"></b><input type="range" id="time" min="0" value="0"></label>
+<div id="snap"></div>
+<h2>All processes</h2>
+<p>Select a column heading to sort. “Seen for” is how long the process appeared in samples.</p>
+<div class="scroll"><table><thead><tr id="head"></tr></thead><tbody id="rows"></tbody></table></div>
+
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const mb=k=>(k/1024).toFixed(1);
+const ADVICE={
+'NetworkManager-wait-online':'Disable if nothing needs the network during boot (no network mounts).',
+'systemd-networkd-wait-online':'Disable if nothing needs the network during boot, or limit which interface it waits for.',
+'systemd-udev-settle':'Deprecated. Find which unit requires it: systemctl list-dependencies --reverse systemd-udev-settle.service',
+'ModemManager':'Disable if you have no cellular modem.',
+'bluetooth':'Disable if you do not use Bluetooth.',
+'cups':'Disable if you never print.',
+'avahi-daemon':'Disable if you do not need .local network discovery.',
+'lvm2-monitor':'Disable only if you do not use LVM.',
+'apt-daily':'Run by a timer; check systemctl list-timers before changing it.',
+'man-db':'Manual index rebuild, run by a timer. Usually not part of boot.'};
+let D,sel=null,sortKey='peak',down=true;
+
+function parse(txt){
+ const d={mem:0,us:0,fin:0,units:[],samples:{},avail:{},chain:[]};
+ for(const line of txt.split('\n')){
+  const f=line.split('\t');
+  if(f[0]=='M')d.mem=+f[1];
+  if(f[0]=='U'){d.us=f[1]/1e6;d.fin=f[2]/1e6}
+  if(f[0]=='S')d.units.push({n:f[1],a:f[2]/1e6,b:f[3]/1e6});
+  if(f[0]=='A')d.avail[f[1]]=+f[2];
+  if(f[0]=='P')(d.samples[f[1]]??=[]).push({id:f[4]+' ['+f[2]+']',m:+f[3]});
+  if(f[0]=='C')d.chain.push(f.slice(1).join(' '));
+ }
+ d.times=Object.keys(d.samples).sort((a,b)=>a-b);
+ if(!d.times.length&&!d.units.length)throw Error('No BootLens data found. Run collect.sh and open its .tsv file.');
+ const P=new Map();
+ d.times.forEach(t=>d.samples[t].forEach(s=>{
+  let p=P.get(s.id);
+  if(!p)P.set(s.id,p={n:s.id,first:+t,start:s.m,peak:0,sum:0,c:0,at:{}});
+  p.at[t]=s.m;p.last=s.m;p.end=+t;p.peak=Math.max(p.peak,s.m);p.sum+=s.m;p.c++;
+ }));
+ d.procs=[...P.values()];
+ d.procs.forEach(p=>{p.avg=p.sum/p.c;p.dur=p.end-p.first;
+  p.flag=p.peak>Math.max(51200,d.mem*.05)?'Heavy':(p.last-p.start>5120&&p.last>p.start*1.2)?'Growing':''});
+ const crit=new Set(d.chain.filter(l=>l.includes('+')).map(l=>(l.match(/[^\s│├└─]+\.(service|mount|socket|swap|target)/)||[])[0]));
+ d.units=d.units.filter(u=>!d.fin||u.a<=d.fin);
+ d.units.forEach(u=>{u.dur=u.b-u.a;u.flag=u.dur>1?(crit.has(u.n)?'bad':'slow'):''});
+ d.units.sort((a,b)=>b.dur-a.dur);
+ return d;
+}
+
+function render(){
+ const slow=D.units.filter(u=>u.flag).sort((a,b)=>(a.flag>b.flag)-(a.flag<b.flag)||b.dur-a.dur);
+ const heavy=D.procs.filter(p=>p.flag).sort((a,b)=>b.peak-a.peak);
+ let h=`<p>${D.fin?`Boot finished at <b>${D.fin.toFixed(1)} s</b>; userspace began at ${D.us.toFixed(1)} s.`:'Boot had not finished when this was recorded.'} ${D.mem?`RAM: ${mb(D.mem)} MiB.`:''}</p><ul>`;
+ slow.slice(0,8).forEach(u=>{const k=u.n.replace(/(@.*)?\.\w+$/,'');
+  h+=`<li><span class="${u.flag}">${esc(u.n)}</span> took ${u.dur.toFixed(1)} s${u.flag=='bad'?' and is likely delaying boot':''}. ${esc(ADVICE[k]||'Check: journalctl -b -u '+u.n)}</li>`});
+ heavy.slice(0,6).forEach(p=>h+=`<li><b>${esc(p.n)}</b>: ${p.flag=='Heavy'?'large, peak '+mb(p.peak)+' MiB':'grew from '+mb(p.start)+' to '+mb(p.last)+' MiB (watch it; this alone does not prove a leak)'}.</li>`);
+ if(!slow.length&&!heavy.length)h+='<li>Nothing crossed the warning thresholds.</li>';
+ $('find').innerHTML=h+'</ul><p>Before disabling anything, check what depends on it. To try: <code>sudo systemctl disable --now NAME</code>; to undo: <code>sudo systemctl enable --now NAME</code>. Leave systemd-journald, systemd-udevd, systemd-logind and dbus enabled.</p>';
+
+ const U=D.units.filter(u=>u.dur>.01).slice(0,60).sort((a,b)=>a.a-b.a);
+ const max=Math.max(1,...U.map(u=>u.b));
+ $('gantt').innerHTML=U.length?`<svg viewBox="0 0 900 ${U.length*20+24}">`+[0,.25,.5,.75,1].map(f=>`<text x="${260+f*590}" y="12">${(f*max).toFixed(1)}s</text>`).join('')+U.map((u,i)=>{const y=i*20+20,x=260+u.a/max*590;return`<text x="0" y="${y+11}">${esc(u.n.slice(0,40))}</text><rect x="${x}" y="${y}" width="${Math.max(2,u.dur/max*590)}" height="14" fill="var(--${u.flag||'mem'})"><title>${esc(u.n)}: ${u.dur.toFixed(2)} s, started at ${u.a.toFixed(2)} s</title></rect><text x="${x+Math.max(2,u.dur/max*590)+4}" y="${y+11}">${u.dur.toFixed(1)}</text>`}).join('')+'</svg>':'<p>No unit timings in this report.</p>';
+ $('time').max=Math.max(0,D.times.length-1);$('time').value=D.times.length-1;
+ area();snap();table();
+}
+
+function area(){
+ const T=D.times;if(!T.length){$('area').innerHTML='<p>No memory samples.</p>';return}
+ const tot=T.map(t=>D.samples[t].reduce((s,p)=>s+p.m,0)),max=Math.max(...tot)*1.1;
+ const t0=+T[0],span=(+T.at(-1)-t0)||1;
+ const X=t=>60+(t-t0)/span*830,Y=v=>220-v/max*200;
+ const pts=T.map((t,i)=>X(t)+','+Y(tot[i])).join(' ');
+ const p=D.procs.find(p=>p.n==sel);
+ $('area').innerHTML=`<svg viewBox="0 0 900 245"><polygon points="60,220 ${pts} ${X(T.at(-1))},220" fill="var(--mem)" opacity=".3"/><polyline points="${pts}" fill="none" stroke="var(--mem)" stroke-width="2"/>${p?`<polyline points="${T.filter(t=>t in p.at).map(t=>X(t)+','+Y(p.at[t])).join(' ')}" fill="none" stroke="var(--bad)" stroke-width="3"/><text x="65" y="14">${esc(p.n)}, peak ${mb(p.peak)} MiB</text>`:''}<text x="0" y="24">${mb(max)}</text><text x="0" y="220">0 MiB</text><text x="60" y="240">${t0.toFixed(0)} s</text><text x="855" y="240">${(+T.at(-1)).toFixed(0)} s</text></svg>`;
+}
+
+function snap(){
+ const t=D.times[$('time').value];
+ if(t===undefined){$('snap').innerHTML='';$('tl').textContent='';return}
+ $('tl').textContent=(+t).toFixed(1)+' s'+(D.avail[t]?`, ${mb(D.mem-D.avail[t])} MiB of RAM in use (including kernel)`:'');
+ const top=[...D.samples[t]].sort((a,b)=>b.m-a.m).slice(0,10);
+ $('snap').innerHTML=`<svg viewBox="0 0 900 ${top.length*22}">`+top.map((p,i)=>`<text x="0" y="${i*22+14}">${esc(p.id)}</text><rect x="260" y="${i*22+3}" width="${p.m/top[0].m*560}" height="15" fill="var(--mem)"/><text x="${265+p.m/top[0].m*560}" y="${i*22+14}">${mb(p.m)} MiB</text>`).join('')+'</svg>';
+}
+
+function table(){
+ const cols=[['n','Process'],['first','First seen (s)'],['dur','Seen for (s)'],['avg','Average MiB'],['peak','Peak MiB'],['flag','Flag']];
+ $('head').innerHTML=cols.map(c=>`<th tabindex="0" data-k="${c[0]}">${c[1]}</th>`).join('');
+ const L=[...D.procs].sort((a,b)=>(a[sortKey]>b[sortKey]?1:a[sortKey]<b[sortKey]?-1:0)*(down?-1:1));
+ $('rows').innerHTML=L.map(p=>`<tr tabindex="0" data-n="${esc(p.n)}"><td>${esc(p.n)}</td><td>${p.first.toFixed(1)}</td><td>${p.dur.toFixed(1)}</td><td>${mb(p.avg)}</td><td>${mb(p.peak)}</td><td class="slow">${p.flag}</td></tr>`).join('');
+}
+
+function act(e){
+ const th=e.target.closest('th'),tr=e.target.closest('tr[data-n]');
+ if(th){down=sortKey==th.dataset.k?!down:true;sortKey=th.dataset.k;table()}
+ if(tr){sel=tr.dataset.n;area();$('area').scrollIntoView({block:'center'})}
+}
+document.addEventListener('click',act);
+document.addEventListener('keydown',e=>{if(e.key=='Enter')act(e)});
+$('time').oninput=snap;
+
+function load(txt,label){
+ try{D=parse(txt);sel=null;render();$('status').textContent=label}
+ catch(e){$('status').textContent=e.message}
+}
+$('file').onchange=async e=>{const f=e.target.files[0];if(f)load(await f.text(),'Showing '+f.name)};
+
+function demo(){
+ let s='M\t2048000\nU\t2100000\t14800000\n';
+ [['systemd-journald',2.3,2.7],['systemd-udevd',2.8,3.1],['systemd-udev-settle',3.1,5.4],['NetworkManager',5.5,6.3],['NetworkManager-wait-online',6.3,14.4],['ssh',14.4,14.7],['man-db',6,9.2]].forEach(u=>s+=`S\t${u[0]}.service\t${u[1]*1e6}\t${u[2]*1e6}\n`);
+ for(let i=0;i<30;i++){const t=3+i*2;s+=`A\t${t}\t${1850000-i*2000}\n`;
+  [[1,'systemd',11000],[210,'systemd-journal',9000+i*500],[240,'systemd-udevd',7000],[400,'NetworkManager',19000],[500,'unattended-upgr',i>5?64000:21000],[600,'sshd',7500]].forEach(p=>s+=`P\t${t}\t${p[0]}\t${p[2]}\t${p[1]}\n`)}
+ return s+'C\tNetworkManager-wait-online.service @6.3s +8.1s\n';
+}
+load(demo(),'Showing example data, not your machine. Open your own report above.');
+fetch('report.tsv').then(r=>r.ok?r.text():null).then(t=>{if(t&&!$('file').files.length)load(t,'Showing report.tsv from this site.')}).catch(()=>{});
+</script></body></html>
